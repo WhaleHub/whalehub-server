@@ -23,6 +23,17 @@ import {
 // Max fee for transactions (1 XLM in stroops for reliability)
 const MAX_FEE = '1000000';
 
+// Amounts below this are not worth a claimable balance (each CB locks 0.5 XLM of
+// reserve). They stay pending in the contract and roll into the next lock.
+const MIN_ICE_LOCK_STROOPS = 10_000_000n; // 1 AQUA
+
+/** Exact stroops -> "1234.5678901" without going through a JS float. */
+function stroopsToAmount(stroops: bigint): string {
+  const whole = stroops / 10_000_000n;
+  const frac = (stroops % 10_000_000n).toString().padStart(7, '0');
+  return `${whole}.${frac}`;
+}
+
 /**
  * ICE Locking Cron Service
  *
@@ -173,32 +184,49 @@ export class IceLockingService implements OnModuleInit {
       // still sitting in the wallet.
       const marker = readIceMarker();
       if (marker) {
-        const reservedAqua = Number(BigInt(marker.amountStroops)) / 1e7;
-        this.logger.log(
-          `Recovery: ICE reservation marker for ${reservedAqua} AQUA (at ${marker.at}). ` +
-            `Re-creating claimable balance...`,
-        );
-        await this.createClaimableBalance(reservedAqua, 5);
-        clearIceMarker();
-        this.logger.log(
-          `Recovery complete: claimable balance created for ${reservedAqua} reserved AQUA`,
-        );
-        await this.waitForIceTokens();
+        const reservedStroops = BigInt(marker.amountStroops);
+        const reservedAqua = stroopsToAmount(reservedStroops);
+        if (reservedStroops < MIN_ICE_LOCK_STROOPS) {
+          // Dust (e.g. a 1-stroop rounding remainder): a CB would lock 0.5 XLM
+          // of reserve for nothing. Release the reservation and move on.
+          this.logger.warn(
+            `Recovery: ICE marker for ${reservedAqua} AQUA is below the ` +
+              `${stroopsToAmount(MIN_ICE_LOCK_STROOPS)} AQUA minimum; clearing it without locking.`,
+          );
+          clearIceMarker();
+        } else {
+          this.logger.log(
+            `Recovery: ICE reservation marker for ${reservedAqua} AQUA (at ${marker.at}). ` +
+              `Re-creating claimable balance...`,
+          );
+          await this.createClaimableBalance(reservedStroops, 5);
+          clearIceMarker();
+          this.logger.log(
+            `Recovery complete: claimable balance created for ${reservedAqua} reserved AQUA`,
+          );
+          await this.waitForIceTokens();
+        }
       }
 
       // STEP 1: Get pending AQUA amount from staking contract
-      const pendingAqua = await this.getPendingAquaForIce();
+      // Kept in exact stroops end to end. A float round-trip once authorized
+      // 1 stroop less than the CB tried to lock (13400.1103259 * 1e7 =
+      // 134001103258.99998 -> floor), so the CB failed op_underfunded for 3 runs.
+      const pendingStroops = await this.getPendingAquaForIce();
 
-      if (pendingAqua <= 0) {
-        this.logger.log('No pending AQUA for ICE locking. Skipping...');
+      if (pendingStroops < MIN_ICE_LOCK_STROOPS) {
+        this.logger.log(
+          `Pending AQUA for ICE (${stroopsToAmount(pendingStroops)}) below ` +
+            `${stroopsToAmount(MIN_ICE_LOCK_STROOPS)} AQUA minimum. Skipping...`,
+        );
         return;
       }
 
+      const pendingAqua = stroopsToAmount(pendingStroops);
       this.logger.log(`Pending AQUA for ICE: ${pendingAqua}`);
-      const pendingStroops = BigInt(Math.round(pendingAqua * 1e7));
 
       // STEP 2: Authorize ICE lock (5 years for maximum ICE; Aquarius caps multiplier at its own protocol max)
-      const lockId = await this.authorizeIceLock(pendingAqua, 5);
+      const lockId = await this.authorizeIceLock(pendingStroops, 5);
       this.logger.log(`ICE lock authorized with ID: ${lockId}`);
 
       // STEP 3: Transfer AQUA from contract to admin, then immediately RESERVE it.
@@ -211,7 +239,7 @@ export class IceLockingService implements OnModuleInit {
       );
 
       // STEP 4: Create claimable balance on Stellar Classic, then release the reservation.
-      await this.createClaimableBalance(pendingAqua, 5);
+      await this.createClaimableBalance(pendingStroops, 5);
       clearIceMarker();
       this.logger.log(`Claimable balance created for Aquarius`);
 
@@ -241,7 +269,11 @@ export class IceLockingService implements OnModuleInit {
    * Check admin wallet's classic Stellar AQUA balance via Horizon.
    * AQUA transferred from the staking contract lands here as a classic asset.
    */
-  private async getAdminAquaBalance(): Promise<number> {
+  private async getAdminAquaBalance(): Promise<number>;
+  private async getAdminAquaBalance(nullOnError: true): Promise<number | null>;
+  private async getAdminAquaBalance(
+    nullOnError = false,
+  ): Promise<number | null> {
     try {
       const account = await this.horizonServer.loadAccount(
         this.adminKeypair.publicKey(),
@@ -258,41 +290,41 @@ export class IceLockingService implements OnModuleInit {
       this.logger.log(`Admin wallet AQUA balance: ${balance}`);
       return balance;
     } catch (error) {
-      this.logger.warn(
-        `Failed to get admin AQUA balance: ${error.message}`,
-      );
-      return 0;
+      this.logger.warn(`Failed to get admin AQUA balance: ${error.message}`);
+      return nullOnError ? null : 0;
     }
   }
 
   /**
    * Query pending AQUA available for ICE locking
    */
-  private async getPendingAquaForIce(): Promise<number> {
+  private async getPendingAquaForIce(): Promise<bigint> {
     const contract = new StellarSdk.Contract(this.stakingContractId);
     const operation = contract.call('get_pending_aqua_for_ice');
 
     const result = await this.simulateTransaction(operation);
     const scVal = StellarSdk.scValToNative(result.result.retval);
 
-    return Number(scVal) / 1e7; // Convert from stroop to AQUA
+    return BigInt(scVal); // stroops
   }
 
   /**
    * Authorize ICE lock in staking contract
    */
   private async authorizeIceLock(
-    aquaAmount: number,
+    amountStroops: bigint,
     durationYears: number,
     maxRetries = 3,
   ): Promise<number> {
     const contract = new StellarSdk.Contract(this.stakingContractId);
 
-    const managerScVal = StellarSdk.nativeToScVal(this.adminKeypair.publicKey(), { type: 'address' });
-    const aquaAmountI128 = StellarSdk.nativeToScVal(
-      BigInt(Math.floor(aquaAmount * 1e7)),
-      { type: 'i128' },
+    const managerScVal = StellarSdk.nativeToScVal(
+      this.adminKeypair.publicKey(),
+      { type: 'address' },
     );
+    const aquaAmountI128 = StellarSdk.nativeToScVal(amountStroops, {
+      type: 'i128',
+    });
     const duration = StellarSdk.nativeToScVal(durationYears, { type: 'u64' });
 
     const operation = contract.call(
@@ -366,8 +398,15 @@ export class IceLockingService implements OnModuleInit {
     const contract = new StellarSdk.Contract(this.stakingContractId);
     const lockIdU64 = StellarSdk.nativeToScVal(lockId, { type: 'u64' });
 
-    const managerScVal = StellarSdk.nativeToScVal(this.adminKeypair.publicKey(), { type: 'address' });
-    const operation = contract.call('transfer_authorized_aqua', managerScVal, lockIdU64);
+    const managerScVal = StellarSdk.nativeToScVal(
+      this.adminKeypair.publicKey(),
+      { type: 'address' },
+    );
+    const operation = contract.call(
+      'transfer_authorized_aqua',
+      managerScVal,
+      lockIdU64,
+    );
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
@@ -415,10 +454,11 @@ export class IceLockingService implements OnModuleInit {
    * orphaned AQUA between failed attempts (2026-05-16 incident).
    */
   private async createClaimableBalance(
-    aquaAmount: number,
+    amountStroops: bigint,
     durationYears: number,
     maxRetries = 3,
   ): Promise<void> {
+    const aquaAmount = stroopsToAmount(amountStroops);
     const unlockTime =
       Math.floor(Date.now() / 1000) + durationYears * 365 * 24 * 60 * 60;
     const claimant = new StellarSdk.Claimant(
@@ -428,11 +468,18 @@ export class IceLockingService implements OnModuleInit {
       ),
     );
 
-    let lastAttemptAqua = aquaAmount;
+    // Baseline = wallet balance BEFORE the first attempt, so a timed-out
+    // attempt that actually landed shows up as a drop. (Seeding this with the
+    // CB amount never detected a landed attempt when the wallet also held
+    // bribe AQUA, so a timeout could create the CB twice.)
+    let lastAttemptAqua = await this.getAdminAquaBalance(true);
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      // Re-load account each attempt for a fresh sequence number.
-      const account = await this.horizonServer.loadAccount(
+      // Re-load account each attempt for a fresh sequence number. Read it from
+      // RPC, not Horizon: the authorize/transfer Soroban txs were just submitted
+      // through RPC and Horizon ingestion can lag a ledger behind, which handed
+      // us a stale sequence -> tx_bad_seq (2026-11-21 04:00, 2026-11-22 16:00).
+      const account = await this.server.getAccount(
         this.adminKeypair.publicKey(),
       );
 
@@ -443,7 +490,7 @@ export class IceLockingService implements OnModuleInit {
         .addOperation(
           Operation.createClaimableBalance({
             asset: this.aquaAsset,
-            amount: aquaAmount.toFixed(7),
+            amount: aquaAmount,
             claimants: [claimant],
           }),
         )
@@ -453,7 +500,8 @@ export class IceLockingService implements OnModuleInit {
       transaction.sign(this.adminKeypair);
 
       try {
-        const response = await this.horizonServer.submitTransaction(transaction);
+        const response =
+          await this.horizonServer.submitTransaction(transaction);
         this.logger.log(
           `Claimable balance created (attempt ${attempt}): ${response.hash}`,
         );
@@ -466,13 +514,17 @@ export class IceLockingService implements OnModuleInit {
           status === 504 ||
           /timed?[ -]?out/i.test(String(error?.message)) ||
           /timed?[ -]?out/i.test(JSON.stringify(resultCodes));
+        // tx_bad_seq means nothing was applied; a rebuild with a fresh
+        // sequence can succeed, so retry it rather than give up.
+        const isBadSeq = resultCodes?.transaction === 'tx_bad_seq';
         const isPermanent =
           !isTimeout &&
+          !isBadSeq &&
           (resultCodes?.transaction || resultCodes?.operations);
 
         this.logger.warn(
           `createClaimableBalance attempt ${attempt}/${maxRetries} failed ` +
-            `(${isTimeout ? 'TIMEOUT' : isPermanent ? 'PERMANENT' : 'UNKNOWN'}). ` +
+            `(${isTimeout ? 'TIMEOUT' : isBadSeq ? 'BAD_SEQ' : isPermanent ? 'PERMANENT' : 'UNKNOWN'}). ` +
             `Result codes: ${JSON.stringify(resultCodes)}`,
         );
 
@@ -493,8 +545,18 @@ export class IceLockingService implements OnModuleInit {
         // attempt actually landed by reading the admin AQUA balance. If it
         // dropped by ~aquaAmount, the claimable balance was created; stop.
         await this.sleep(5000);
-        const currentAqua = await this.getAdminAquaBalance();
-        if (currentAqua + 0.01 < lastAttemptAqua) {
+        const currentAqua = await this.getAdminAquaBalance(true);
+        if (currentAqua === null || lastAttemptAqua === null) {
+          // Can't tell whether the previous attempt landed; resubmitting could
+          // lock the AQUA twice. Leave the marker for Step 0b / a human.
+          throw new Error(
+            `createClaimableBalance: cannot read admin AQUA balance to verify attempt ${attempt}; not retrying`,
+          );
+        }
+        if (
+          currentAqua + Number(amountStroops) / 1e7 - 0.01 <=
+          lastAttemptAqua
+        ) {
           this.logger.log(
             `Admin AQUA dropped ${lastAttemptAqua} → ${currentAqua}; ` +
               `prior attempt landed despite timeout. Stopping retry.`,
@@ -587,7 +649,10 @@ export class IceLockingService implements OnModuleInit {
    */
   private async syncContractIceBalances(maxRetries = 3): Promise<void> {
     const contract = new StellarSdk.Contract(this.stakingContractId);
-    const managerScVal = StellarSdk.nativeToScVal(this.adminKeypair.publicKey(), { type: 'address' });
+    const managerScVal = StellarSdk.nativeToScVal(
+      this.adminKeypair.publicKey(),
+      { type: 'address' },
+    );
     const operation = contract.call('sync_all_ice_balances', managerScVal);
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
