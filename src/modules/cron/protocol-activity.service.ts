@@ -5,7 +5,7 @@ import axios from 'axios';
 import * as fs from 'fs';
 import * as path from 'path';
 import { TelegramClient, escapeHtml } from './telegram';
-import { classifyLedgerRangeError } from './ledger-range';
+import { classifyLedgerRangeError, isLedgerRangeError } from './ledger-range';
 
 /**
  * Protocol activity tracker + Telegram notifier.
@@ -183,8 +183,15 @@ export class ProtocolActivityService implements OnModuleInit {
       }
     }
     // First-ever start: anchor the cursor so history is never posted.
+    // Anchor at the chain tip, not lastSeenLedger: a backfill cut short by a
+    // lagging RPC node leaves lastSeenLedger days back, and anchoring there
+    // would post that whole history on the next poll.
     if (!this.lastNotifiedLedger && this.lastSeenLedger) {
-      this.lastNotifiedLedger = this.lastSeenLedger;
+      try {
+        this.lastNotifiedLedger = (await this.server.getLatestLedger()).sequence;
+      } catch {
+        this.lastNotifiedLedger = this.lastSeenLedger;
+      }
       this.writeCursor();
     }
 
@@ -259,6 +266,8 @@ export class ProtocolActivityService implements OnModuleInit {
     let cursor: string | undefined;
     const fresh: ActivityItem[] = [];
     const toPost: { item: ActivityItem; html: string }[] = [];
+    let latest = 0;
+    let aborted = false;
 
     // Same pagination rule as the APY indexer: stop only when the cursor stops
     // advancing — empty intermediate pages are normal.
@@ -269,8 +278,20 @@ export class ProtocolActivityService implements OnModuleInit {
       };
       if (cursor) params.cursor = cursor;
       else params.startLedger = startLedger;
-      const resp: any = await this.server.getEvents(params);
-      if (resp.latestLedger) this.lastSeenLedger = resp.latestLedger;
+      let resp: any;
+      try {
+        resp = await this.server.getEvents(params);
+      } catch (err: any) {
+        // A lagging RPC node rejects the cursor of a page another node served
+        // ("ledger range"). Stop here without advancing; the next poll re-reads
+        // from the same start (feed and claims dedupe by event id).
+        if (cursor && isLedgerRangeError(err.message)) {
+          aborted = true;
+          break;
+        }
+        throw err;
+      }
+      if (resp.latestLedger) latest = resp.latestLedger;
 
       for (const ev of resp.events || []) {
         if (this.feed.some((f) => f.id === ev.id) || fresh.some((f) => f.id === ev.id)) continue;
@@ -291,6 +312,9 @@ export class ProtocolActivityService implements OnModuleInit {
       if (!next || next === cursor) break;
       cursor = next;
     }
+    // Only move the cursor once every page was read, so a failed page is retried.
+    if (!aborted && latest) this.lastSeenLedger = latest;
+    else this.lastSeenLedger = Math.max(this.lastSeenLedger, startLedger - 1);
 
     if (fresh.length) {
       this.feed = [...fresh.reverse(), ...this.feed]

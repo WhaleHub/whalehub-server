@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as StellarSdk from '@stellar/stellar-sdk';
-import { classifyLedgerRangeError } from './ledger-range';
+import { classifyLedgerRangeError, isLedgerRangeError } from './ledger-range';
 
 /**
  * Staking APY Indexer
@@ -234,6 +234,8 @@ export class StakingApyIndexerService implements OnModuleInit {
   private async fetchAndIngest(startLedger: number): Promise<void> {
     let cursor: string | undefined;
     let totalIngested = 0;
+    let latest = 0;
+    let aborted = false;
     // The Soroban RPC server caps `getEvents` responses at ~24 events per call
     // regardless of the `limit` we pass, and chunks pagination by ledger range
     // — so intermediate pages can return 0 events while later pages still hold
@@ -257,9 +259,20 @@ export class StakingApyIndexerService implements OnModuleInit {
       // RPC requires either startLedger OR cursor, not both.
       if (cursor) params.cursor = cursor;
       else params.startLedger = startLedger;
-      const resp: any = await this.server.getEvents(params);
+      let resp: any;
+      try {
+        resp = await this.server.getEvents(params);
+      } catch (err: any) {
+        // Lagging RPC node rejected a cursor from another node: retry next poll
+        // from the same start (events dedupe by id).
+        if (cursor && isLedgerRangeError(err.message)) {
+          aborted = true;
+          break;
+        }
+        throw err;
+      }
 
-      if (resp.latestLedger) this.lastSeenLedger = resp.latestLedger;
+      if (resp.latestLedger) latest = resp.latestLedger;
 
       const nextCursor: string | undefined = resp.cursor;
       const events = resp.events || [];
@@ -282,6 +295,9 @@ export class StakingApyIndexerService implements OnModuleInit {
       if (!nextCursor || nextCursor === cursor) break;
       cursor = nextCursor;
     }
+    // Only move forward once every page was read, so a failed page is retried.
+    if (!aborted && latest) this.lastSeenLedger = latest;
+    else this.lastSeenLedger = Math.max(this.lastSeenLedger, startLedger - 1);
     if (totalIngested > 0) {
       this.events.sort((a, b) => a.timestamp - b.timestamp);
       this.lastUpdated = Math.floor(Date.now() / 1000);

@@ -1,4 +1,4 @@
-import { classifyLedgerRangeError } from './ledger-range';
+import { classifyLedgerRangeError, isLedgerRangeError } from './ledger-range';
 
 describe('classifyLedgerRangeError', () => {
   const msg = 'startLedger must be within the ledger range: 65978338 - 66099297';
@@ -22,5 +22,12 @@ describe('classifyLedgerRangeError', () => {
   it('ignores other errors', () => {
     expect(classifyLedgerRangeError('socket hang up', 1)).toBeNull();
     expect(classifyLedgerRangeError(undefined, 1)).toBeNull();
+  });
+});
+
+describe('isLedgerRangeError', () => {
+  it('matches the RPC range rejection only', () => {
+    expect(isLedgerRangeError('startLedger must be within the ledger range: 1 - 2')).toBe(true);
+    expect(isLedgerRangeError('timeout')).toBe(false);
   });
 });

@@ -27,3 +27,7 @@ export function classifyLedgerRangeError(
   if (startLedger < oldest) return { kind: 'behind', oldest, latest };
   return null;
 }
+
+export function isLedgerRangeError(message: string | undefined): boolean {
+  return RANGE_RE.test(message || '');
+}
