@@ -5,6 +5,7 @@ import axios from 'axios';
 import * as fs from 'fs';
 import * as path from 'path';
 import { TelegramClient, escapeHtml } from './telegram';
+import { classifyLedgerRangeError } from './ledger-range';
 
 /**
  * Protocol activity tracker + Telegram notifier.
@@ -226,18 +227,27 @@ export class ProtocolActivityService implements OnModuleInit {
   private async poll(): Promise<void> {
     if (this.polling || !this.lastSeenLedger) return;
     this.polling = true;
+    const startLedger = this.lastSeenLedger + 1;
     try {
-      await this.fetchAndProcess(this.lastSeenLedger + 1);
+      await this.fetchAndProcess(startLedger);
       this.stats.lastPollAt = Date.now();
     } catch (err: any) {
-      this.stats.lastError = err.message;
-      // Fell out of RPC retention (long outage) → re-anchor rather than stall forever.
-      if (/ledger range/i.test(err.message)) {
-        this.lastSeenLedger = (await this.server.getLatestLedger()).sequence;
+      const range = classifyLedgerRangeError(err.message, startLedger);
+      if (range?.kind === 'ahead') {
+        // The RPC node that answered is a ledger or two behind us. Not an
+        // outage and nothing is missed: the next poll asks again.
+        this.logger.debug(`Activity poll: RPC node at ${range.latest}, waiting for ${startLedger}`);
+      } else if (range?.kind === 'behind') {
+        // Really fell out of RPC retention (long outage): resume from the
+        // oldest ledger still held, so only the gap before it is lost.
+        this.stats.lastError = err.message;
+        const missed = range.oldest - startLedger;
+        this.lastSeenLedger = range.oldest - 1;
         await this.postAdmin(
-          `⚠️ Activity tracker fell outside RPC retention; events before ledger ${this.lastSeenLedger} were not posted.`,
+          `⚠️ Activity tracker fell outside RPC retention; ${missed} ledgers before ${range.oldest} were not posted.`,
         );
       } else {
+        this.stats.lastError = err.message;
         this.logger.debug(`Activity poll error: ${err.message}`);
       }
     } finally {

@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as StellarSdk from '@stellar/stellar-sdk';
+import { classifyLedgerRangeError } from './ledger-range';
 
 /**
  * Staking APY Indexer
@@ -214,7 +215,19 @@ export class StakingApyIndexerService implements OnModuleInit {
   private async poll(): Promise<void> {
     const startLedger = this.lastSeenLedger > 0 ? this.lastSeenLedger + 1 : undefined;
     if (!startLedger) return;
-    await this.fetchAndIngest(startLedger);
+    try {
+      await this.fetchAndIngest(startLedger);
+    } catch (err: any) {
+      const range = classifyLedgerRangeError(err.message, startLedger);
+      if (range?.kind === 'ahead') return; // lagging RPC node; retry next poll
+      if (range?.kind !== 'behind') throw err;
+      // Fell out of retention: resume from the oldest ledger the node holds.
+      this.logger.warn(
+        `APY indexer fell outside RPC retention; resuming at ledger ${range.oldest}`,
+      );
+      this.lastSeenLedger = range.oldest - 1;
+      await this.fetchAndIngest(range.oldest);
+    }
     this.pruneOld();
   }
 
